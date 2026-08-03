@@ -49,9 +49,10 @@ _CACHE_FILE = ".search_cache.json"
 # Measured on a 28-video corpus with the model above (max cosine per query):
 #   off-topic  (bitcoin / diesel engines / pizza dough)   0.148 - 0.355
 #   on-topic   (incl. Italian questions on English video) 0.409 - 0.686
-# 0.35 sits in that gap. It is calibrated on ONE corpus and ONE model, so it is
-# a default, not a law — override with --floor if a channel behaves differently.
-_SEMANTIC_FLOOR = 0.35
+# 0.38 sits in that gap, above the worst off-topic and below the weakest
+# on-topic. It is calibrated on ONE corpus and ONE model, so it is a default,
+# not a law — override with --floor if a channel behaves differently.
+_SEMANTIC_FLOOR = 0.38
 
 # A query term must carry this much IDF before it may match a video TITLE.
 # With BM25's idf = log(1 + (N-df+0.5)/(df+0.5)), 1.0 is the point where a term
