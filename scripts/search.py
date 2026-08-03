@@ -246,7 +246,8 @@ def _title_ranking(blocks: list[dict], query_tokens: list[str],
 # ------------------------------------------------------------------- query
 
 def query(root: str | Path, question: str, k: int = 5,
-          video: str | None = None, exact: bool = False) -> list[dict]:
+          video: str | None = None, exact: bool = False,
+          notes: list[str] | None = None) -> list[dict]:
     """Best passages for `question`, optionally restricted to one video.
 
     Up to three rankings are fused with RRF: BM25 (words), title match (what a
@@ -309,6 +310,26 @@ def query(root: str | Path, question: str, k: int = 5,
     else:
         hits = bm25_hits[:k]
 
+    # Tell the caller when --exact would have shown something this ranking hid.
+    #
+    # Score-aware fusion was tried first and measured: no weighting recovers a
+    # buried verbatim match without breaking paraphrase queries, because a high
+    # BM25 score means "these exact words are dense here" — decisive for a quote,
+    # misleading for a paraphrase. The data cannot tell those apart; only the
+    # asker's INTENT can, and that is not in the query.
+    #
+    # So the modes stay separate and the RESULTS are never silently switched.
+    # This only ever adds a note, which is why a threshold is acceptable here
+    # and was not acceptable as a way to pick the ranking.
+    if notes is not None and not exact and len(rankings) > 1 and len(bm25_hits) > 1:
+        (best_i, best_s), (_, second_s) = bm25_hits[0], bm25_hits[1]
+        shown = {i for i, _ in hits}
+        if second_s > 0 and best_s >= 2 * second_s and best_i not in shown:
+            b = blocks[best_i]
+            notes.append(
+                f"A near-verbatim keyword match was outranked by meaning: "
+                f"{b['video']} [{b['time']}]. Rerun with --exact to see it.")
+
     results = []
     for i, score in hits:
         b = blocks[i]
@@ -355,8 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     if not opts.question:
         parser.error("a question is required (or use --index)")
 
+    notes: list[str] = []
     results = query(opts.mind_dir, opts.question, opts.k,
-                    video=opts.video, exact=opts.exact)
+                    video=opts.video, exact=opts.exact, notes=notes)
     if not results:
         # Say it. Printing nothing is indistinguishable from a crash, and the
         # caller cannot tell "not in this corpus" from "something went wrong".
@@ -371,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
     for r in results:
         print(f"[{r['method']}:{r['score']}] {r['video']}  [{r['time']}]  {r['link']}")
         print(f"    {r['snippet']}\n")
+    for note in notes:
+        print(f"note: {note}")
     return 0
 
 

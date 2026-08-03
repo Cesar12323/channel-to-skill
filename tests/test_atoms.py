@@ -409,6 +409,28 @@ class TestSearchCli(unittest.TestCase):
             self.assertTrue(hits)
             self.assertEqual(hits[0]["method"], "bm25")
 
+    def test_note_never_changes_the_results(self):
+        """The hint is additive only. Switching the RANKING on a score threshold
+        was measured and rejected — no weighting recovers a buried verbatim match
+        without breaking paraphrase queries — so the modes stay separate and the
+        results are never silently swapped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mind_fixture(root)
+            notes: list[str] = []
+            with_notes = search.query(root, "pinecone", k=3, notes=notes)
+            without = search.query(root, "pinecone", k=3)
+            self.assertEqual([r["time"] for r in with_notes],
+                             [r["time"] for r in without])
+
+    def test_note_stays_silent_without_a_dominant_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mind_fixture(root)
+            notes: list[str] = []
+            search.query(root, "pinecone", k=3, notes=notes)
+            self.assertEqual(notes, [])   # fixture blocks are near-identical
+
     def test_title_ranking_is_empty_when_nothing_matches(self):
         """It must contribute NOTHING rather than a random order, or it would
         inject noise into the fusion on every unrelated query."""
