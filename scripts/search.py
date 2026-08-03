@@ -246,13 +246,20 @@ def _title_ranking(blocks: list[dict], query_tokens: list[str],
 # ------------------------------------------------------------------- query
 
 def query(root: str | Path, question: str, k: int = 5,
-          video: str | None = None) -> list[dict]:
+          video: str | None = None, exact: bool = False) -> list[dict]:
     """Best passages for `question`, optionally restricted to one video.
 
     Up to three rankings are fused with RRF: BM25 (words), title match (what a
     video is ABOUT), and embeddings (meaning) when the semantic index exists.
     Each is optional; whatever is available gets fused, so the function degrades
-    without branching into separate code paths."""
+    without branching into separate code paths.
+
+    `exact=True` uses BM25 alone. RRF fuses by RANK, which discards how far
+    ahead a hit was: a near-verbatim match scoring 30.8 against 11.2 lands one
+    rank above a mediocre block and can then be outvoted by the other rankings.
+    That is the right trade for a QUESTION and the wrong one for verifying a
+    QUOTE you already have, so the two modes are kept separate and explicit —
+    a threshold that silently flipped between them would be worse than either."""
     root = Path(root)
     blocks, tokens = _load_blocks(root)
     if not blocks:
@@ -280,11 +287,11 @@ def query(root: str | Path, question: str, k: int = 5,
     method = "bm25"
 
     title_ranking = _keep(_title_ranking(blocks, q_tokens, engine.idf))
-    if title_ranking:
+    if title_ranking and not exact:
         rankings.append(title_ranking[:50])
         method = "bm25+title"
 
-    vectors = _load_semantic(root, blocks)
+    vectors = None if exact else _load_semantic(root, blocks)
     if vectors is not None:
         import numpy as np
         from fastembed import TextEmbedding
@@ -331,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="how many passages to return (default: 5)")
     parser.add_argument("--video", default=None, metavar="TEXT",
                         help="only search videos whose title contains TEXT")
+    parser.add_argument("--exact", action="store_true",
+                        help="BM25 only: use when VERIFYING a quote you already "
+                             "have (keyword precision beats meaning here)")
     parser.add_argument("--index", action="store_true",
                         help="(re)build the semantic layer, then exit")
     opts = parser.parse_args(argv)
@@ -345,7 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     if not opts.question:
         parser.error("a question is required (or use --index)")
 
-    results = query(opts.mind_dir, opts.question, opts.k, video=opts.video)
+    results = query(opts.mind_dir, opts.question, opts.k,
+                    video=opts.video, exact=opts.exact)
     if not results:
         # Say it. Printing nothing is indistinguishable from a crash, and the
         # caller cannot tell "not in this corpus" from "something went wrong".

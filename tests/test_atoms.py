@@ -397,6 +397,18 @@ class TestSearchCli(unittest.TestCase):
         ranking = search._title_ranking(blocks, ["the", "mog", "chart"], idf)
         self.assertEqual(ranking[0], 1)          # the video actually named that
 
+    def test_exact_mode_uses_bm25_only(self):
+        """RRF fuses by RANK, discarding how far ahead a hit was: a near-verbatim
+        match at 30.8 vs 11.2 sits one rank up and can be outvoted. Right for a
+        question, wrong for verifying a quote — hence an explicit mode rather
+        than a threshold that flips silently."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_mind_fixture(root)
+            hits = search.query(root, "pinecone namespaces", k=1, exact=True)
+            self.assertTrue(hits)
+            self.assertEqual(hits[0]["method"], "bm25")
+
     def test_title_ranking_is_empty_when_nothing_matches(self):
         """It must contribute NOTHING rather than a random order, or it would
         inject noise into the fusion on every unrelated query."""

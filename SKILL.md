@@ -228,6 +228,9 @@ Format:
   sentence, sparingly — it's a footnote, not a verbal tic.
 - If something is not in the corpus, say so instead of making it up.
 - To find the exact spot: `python tools/search.py . "<question>" --k 5`.
+  Use `--exact` when CHECKING a quote you already have: the hybrid ranking
+  favours meaning and can bury a verbatim match.
+- To see what the corpus even contains: `python tools/browse.py . --topics`.
 - For details, open the relevant reference file in KNOWS/ DOES/ THINKS/ SAYS/.
 ```
 
@@ -240,6 +243,7 @@ to use it (so Claude auto-activates it). Include the structure index and a
 
 ```bash
 python tools/search.py . "<question>" --k 5      # → video + [mm:ss] + deep link
+python tools/search.py . "<quote>" --exact       # VERIFYING a quote you have
 python tools/search.py . "<q>" --video "Tier"    # restrict to matching titles
 python tools/search.py . --index                 # (re)build the semantic layer
 
