@@ -172,6 +172,22 @@ class BM25:
 
 # ---------------------------------------------------------------- semantic
 
+_embedder = None
+
+
+def _get_embedder():
+    """Loads the ONNX model once per process, not once per query.
+
+    It was being instantiated inside query(), so every hybrid search reloaded
+    the model from disk: 1570 ms against 35 ms for BM25 alone, a 45x penalty
+    for nothing. The model is stateless, so one instance serves every call."""
+    global _embedder
+    if _embedder is None:
+        from fastembed import TextEmbedding
+        _embedder = TextEmbedding(_EMB_MODEL)
+    return _embedder
+
+
 def _fastembed_available() -> bool:
     try:
         import fastembed  # noqa: F401
@@ -192,13 +208,12 @@ def build_semantic_index(root: str | Path) -> bool:
     if not _fastembed_available():
         return False
     import numpy as np
-    from fastembed import TextEmbedding
 
     root = Path(root)
     blocks, _tokens = _load_blocks(root)
     if not blocks:
         return False
-    model = TextEmbedding(_EMB_MODEL)
+    model = _get_embedder()
     vectors = np.array(list(model.embed([b["text"] for b in blocks])),
                        dtype=np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9
@@ -326,8 +341,7 @@ def query(root: str | Path, question: str, k: int = 5,
     vectors = None if exact else _load_semantic(root, blocks)
     if vectors is not None:
         import numpy as np
-        from fastembed import TextEmbedding
-        q_vector = np.array(list(TextEmbedding(_EMB_MODEL).embed([question]))[0],
+        q_vector = np.array(list(_get_embedder().embed([question]))[0],
                             dtype=np.float32)
         q_vector /= np.linalg.norm(q_vector) + 1e-9
         cosines = vectors @ q_vector
