@@ -1,0 +1,36 @@
+name: tests
+
+# Every bug this suite now guards against was found by running the pipeline for
+# real, not by reading the code. CI exists so they cannot come back silently.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unittest:
+    strategy:
+      fail-fast: false
+      matrix:
+        # windows-latest is not optional: the console/UTF-8 bugs this suite
+        # covers only ever appeared there (cp1252 consoles mangling accented
+        # video titles, and a crash on the documented manual command).
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Run the atom tests
+        # No network and no third-party deps by design: the atoms are stdlib
+        # only, so CI stays fast and cannot be broken by a yt-dlp release.
+        run: python -m unittest discover -s tests -v
+
+      - name: Byte-compile every script
+        # Catches syntax errors in modules the tests do not import directly.
+        run: python -m compileall -q scripts tools
