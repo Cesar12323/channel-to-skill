@@ -1,25 +1,31 @@
-"""Atom: HYBRID retrieval over the corpus (the skill becomes a RAG agent).
+"""Atom: retrieval over a mind's corpus.
 
 Single responsibility: given a question, find the most relevant PASSAGES
-across all transcripts and return video + timestamp + deep-link + snippet.
-So the agent does not answer from distilled summaries alone: it retrieves the
-exact moment the creator said that thing and cites it.
+across all transcripts and return video + timestamp + deep link + snippet, so
+an agent can cite the moment something was said instead of paraphrasing a
+distilled summary.
 
-Two layers:
-  BM25 Okapi   always available, pure Python, no dependencies.
-  semantic     OPTIONAL via fastembed (multilingual MiniLM): catches synonyms
-               BM25 cannot see ("cost" also finds "pricing"). If fastembed is
-               missing or the index is stale → silent degradation to pure
-               BM25. The two rankings are fused with RRF (Reciprocal Rank
-               Fusion): no fragile normalization across different scales.
+Three rankings, fused with Reciprocal Rank Fusion:
 
-Disk cache: parsing every source file and tokenizing the corpus on each query
-is wasted work — blocks + tokens are cached in .search_cache.json, keyed by a
-fingerprint of the source files (size+mtime), so any fetch invalidates it
-automatically.
+  keywords   BM25 Okapi. Always available, pure Python, no dependencies.
+  title      How well the question matches a video's title, which captures
+             what a video is ABOUT rather than where a word happens to be dense.
+  meaning    Cosine over sentence embeddings. Optional, via fastembed; catches
+             paraphrases and crosses languages. Absent or stale, the other two
+             carry the query.
+
+RRF is used because the three scores live on incompatible scales (BM25 is
+unbounded, cosine is [-1, 1]); fusing by rank avoids normalising between them.
+The trade-off is that rank fusion discards how far ahead a hit was, which
+matters when checking a quote verbatim — hence `exact`, which uses keywords
+alone.
+
+Blocks and their tokens are cached in .search_cache.json, keyed by a
+fingerprint of the source files, so any fetch invalidates it automatically.
 
 Usage:
   python search.py <mind-dir> "how do I configure pinecone" [--k 5]
+  python search.py <mind-dir> "exact sentence to locate" --exact
   python search.py <mind-dir> --index     # (re)builds the semantic layer
 """
 from __future__ import annotations
@@ -41,24 +47,30 @@ import source_md  # noqa: E402
 _EMB_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _CACHE_FILE = ".search_cache.json"
 
-# Cosine similarity ALWAYS has a nearest neighbour: vector space has no notion
-# of "no match", so without a floor an off-topic question returns the least
-# unrelated passage with a confident-looking score. Installing fastembed used to
-# silently defeat the "no results" message that BM25 alone got right.
-#
-# Measured on a 28-video corpus with the model above (max cosine per query):
-#   off-topic  (bitcoin / diesel engines / pizza dough)   0.148 - 0.355
-#   on-topic   (incl. Italian questions on English video) 0.409 - 0.686
-# 0.38 sits in that gap, above the worst off-topic and below the weakest
-# on-topic. It is calibrated on ONE corpus and ONE model, so it is a default,
-# not a law — override with --floor if a channel behaves differently.
-_SEMANTIC_FLOOR = 0.38
+# Cosine similarity always has a nearest neighbour, so an off-topic question
+# still returns its least unrelated passage. Below this similarity a semantic
+# hit is treated as no hit. Sampled with the model above, off-topic questions
+# peaked at 0.36 and on-topic ones bottomed at 0.41, including cross-language
+# ones; 0.38 sits between. That was one corpus and one model, so treat it as a
+# default and override it with --floor where a channel behaves differently.
+DEFAULT_SEMANTIC_FLOOR = 0.38
 
-# A query term must carry this much IDF before it may match a video TITLE.
-# With BM25's idf = log(1 + (N-df+0.5)/(df+0.5)), 1.0 is the point where a term
-# appears in roughly 37% of blocks — beyond that it cannot indicate WHICH video
-# is relevant. Derived from the formula, not tuned against a channel.
-_MIN_TITLE_IDF = 1.0
+# A query term must carry at least this much IDF before it may match a title.
+# Under BM25's idf = log(1 + (N - df + 0.5) / (df + 0.5)), 1.0 is where a term
+# appears in roughly 37% of blocks; past that it cannot indicate which video is
+# relevant, and matching on it alone ("how", "for") produces false hits.
+MIN_TITLE_IDF = 1.0
+
+# How deep to take each ranking before fusing. Fusion only ever reorders the
+# head, so a longer tail costs memory without changing the outcome.
+CANDIDATE_DEPTH = 50
+
+# A keyword hit this many times stronger than the runner-up is effectively
+# verbatim; if fusion then hides it, the caller is told --exact would show it.
+VERBATIM_DOMINANCE = 2.0
+
+# Enough of a passage to judge relevance without reprinting the transcript.
+SNIPPET_CHARS = 280
 
 _re_word = re.compile(r"[a-zàèéìòù0-9][a-zàèéìòù0-9'\-]{1,}", re.IGNORECASE)
 _re_time = re.compile(r"\*\*\[(\d{1,3}:\d{2})\]\*\*")
@@ -176,11 +188,10 @@ _embedder = None
 
 
 def _get_embedder():
-    """Loads the ONNX model once per process, not once per query.
+    """The shared embedding model, loaded on first use.
 
-    It was being instantiated inside query(), so every hybrid search reloaded
-    the model from disk: 1570 ms against 35 ms for BM25 alone, a 45x penalty
-    for nothing. The model is stateless, so one instance serves every call."""
+    Constructing it reads the ONNX weights from disk, which costs far more than
+    a query does; the model is stateless, so one instance serves the process."""
     global _embedder
     if _embedder is None:
         from fastembed import TextEmbedding
@@ -259,33 +270,24 @@ def _rrf(rankings: list[list[int]], k: int = 60) -> dict[int, float]:
 
 def _title_ranking(blocks: list[dict], query_tokens: list[str],
                    idf: dict[str, float]) -> list[int]:
-    """Blocks ranked by how well the query matches their VIDEO TITLE.
+    """Blocks ranked by how well the question matches their video's title.
 
-    "what is the mog chart" must surface the video CALLED that, not a block
-    elsewhere that happens to say "mog" three times — BM25 scores density
-    inside a 60s block and has no notion of what a video is ABOUT.
-
-    Titles are written by the creator and are highly indicative. Matches are
-    weighted with BM25's own IDF (reused, not re-derived) so "the" cannot
-    count as much as "mog".
-
-    Uninformative query terms are dropped outright rather than merely
-    down-weighted: "how do I fix a diesel turbocharger" matched the title
-    "How to Debloat (Every REAL Method)" on the single word "how" and returned
-    it for a question the corpus knows nothing about. With BM25's IDF formula
-    the cut below corresponds to "present in more than ~37% of blocks", i.e. a
-    term that says nothing about WHICH video is relevant. Measured here:
-    the 0.03 · you 0.03 · for 0.28 · get 0.71 · how 0.97 | nose 2.73 ·
-    hypergamy 2.95 · chart 3.10 · fix 3.29 — the gap is wide."""
-    wanted = {t for t in query_tokens if idf.get(t, 0.0) >= _MIN_TITLE_IDF}
-    if not wanted:
+    A title states what a video is about, which keyword density inside a single
+    block cannot: a passing mention can be denser than the video devoted to the
+    subject. Matches are weighted by BM25's IDF, reusing the statistics it has
+    already computed, and terms too common to identify a video are ignored
+    rather than merely down-weighted, since one of them matching is not
+    evidence of anything."""
+    informative = {term for term in query_tokens
+                   if idf.get(term, 0.0) >= MIN_TITLE_IDF}
+    if not informative:
         return []
     scores: dict[int, float] = {}
-    for i, b in enumerate(blocks):
-        hit = wanted & set(_tokenize(b["video"]))
-        if hit:
-            scores[i] = sum(idf.get(t, 0.0) for t in hit)
-    return [i for i, _ in sorted(scores.items(), key=lambda x: x[1], reverse=True)]
+    for index, block in enumerate(blocks):
+        matched = informative & set(_tokenize(block["video"]))
+        if matched:
+            scores[index] = sum(idf.get(term, 0.0) for term in matched)
+    return sorted(scores, key=scores.get, reverse=True)
 
 
 # ------------------------------------------------------------------- query
@@ -293,109 +295,121 @@ def _title_ranking(blocks: list[dict], query_tokens: list[str],
 def query(root: str | Path, question: str, k: int = 5,
           video: str | None = None, exact: bool = False,
           notes: list[str] | None = None,
-          floor: float = _SEMANTIC_FLOOR) -> list[dict]:
+          floor: float = DEFAULT_SEMANTIC_FLOOR) -> list[dict]:
     """Best passages for `question`, optionally restricted to one video.
 
-    Up to three rankings are fused with RRF: BM25 (words), title match (what a
-    video is ABOUT), and embeddings (meaning) when the semantic index exists.
-    Each is optional; whatever is available gets fused, so the function degrades
-    without branching into separate code paths.
+    Keywords, title match and embeddings are fused by rank. Any of the three
+    may be unavailable — no semantic index, no informative term in the title —
+    and the rest carry the query, so there is one code path rather than a
+    branch per combination.
 
-    `exact=True` uses BM25 alone. RRF fuses by RANK, which discards how far
-    ahead a hit was: a near-verbatim match scoring 30.8 against 11.2 lands one
-    rank above a mediocre block and can then be outvoted by the other rankings.
-    That is the right trade for a QUESTION and the wrong one for verifying a
-    QUOTE you already have, so the two modes are kept separate and explicit —
-    a threshold that silently flipped between them would be worse than either."""
+    With `exact`, keywords rank alone. Rank fusion is deliberately blind to
+    margin, so a verbatim hit that leads the keyword ranking by a wide score
+    gap sits only one rank ahead and can be outvoted; that is the right
+    trade when asking a question and the wrong one when locating a sentence
+    you already have. Which of the two is wanted is not recoverable from the
+    query, so it stays an argument rather than a guess.
+
+    If `notes` is given, advisory messages are appended to it. They never
+    affect the results.
+    """
     root = Path(root)
     blocks, tokens = _load_blocks(root)
     if not blocks:
         return []
 
-    # --video restricts the CANDIDATES, not the statistics: BM25 keeps its IDF
-    # over the whole corpus (a term is rare relative to the channel, not to one
-    # video) and the semantic vectors keep their original positions.
-    allowed: set[int] | None = None
+    # A video filter narrows the candidates but not the statistics: IDF stays
+    # relative to the whole channel, and the embedding rows keep their offsets.
+    selected: set[int] | None = None
     if video:
         needle = video.lower()
-        allowed = {i for i, b in enumerate(blocks) if needle in b["video"].lower()}
-        if not allowed:
+        selected = {index for index, block in enumerate(blocks)
+                    if needle in block["video"].lower()}
+        if not selected:
             return []
 
-    def _keep(ranking):
-        return [i for i in ranking if allowed is None or i in allowed]
+    def within_selection(ranking):
+        return [index for index in ranking
+                if selected is None or index in selected][:CANDIDATE_DEPTH]
 
     engine = BM25(tokens)
-    q_tokens = _tokenize(question)
-    depth = 50 if allowed is None else len(blocks)
-    bm25_hits = [h for h in engine.search(q_tokens, k=depth)
-                 if allowed is None or h[0] in allowed]
-    rankings = [[i for i, _ in bm25_hits][:50]]
+    query_tokens = _tokenize(question)
+    # Filtering to one video can discard most of the head, so scan everything.
+    depth = CANDIDATE_DEPTH if selected is None else len(blocks)
+    keyword_hits = [(index, score)
+                    for index, score in engine.search(query_tokens, k=depth)
+                    if selected is None or index in selected]
+
+    rankings = [within_selection([index for index, _ in keyword_hits])]
     method = "bm25"
 
-    title_ranking = _keep(_title_ranking(blocks, q_tokens, engine.idf))
-    if title_ranking and not exact:
-        rankings.append(title_ranking[:50])
-        method = "bm25+title"
+    if not exact:
+        by_title = within_selection(
+            _title_ranking(blocks, query_tokens, engine.idf))
+        if by_title:
+            rankings.append(by_title)
+            method = "bm25+title"
 
     vectors = None if exact else _load_semantic(root, blocks)
     if vectors is not None:
         import numpy as np
-        q_vector = np.array(list(_get_embedder().embed([question]))[0],
-                            dtype=np.float32)
-        q_vector /= np.linalg.norm(q_vector) + 1e-9
-        cosines = vectors @ q_vector
-        semantic_ranking = _keep([int(i) for i in np.argsort(-cosines)
-                                  if cosines[i] >= floor])
-        if semantic_ranking:
-            rankings.append(semantic_ranking[:50])
+        question_vector = np.array(list(_get_embedder().embed([question]))[0],
+                                   dtype=np.float32)
+        question_vector /= np.linalg.norm(question_vector) + 1e-9
+        similarity = vectors @ question_vector
+        by_meaning = within_selection([int(index)
+                                       for index in np.argsort(-similarity)
+                                       if similarity[index] >= floor])
+        if by_meaning:
+            rankings.append(by_meaning)
             method = "hybrid"
 
     if len(rankings) > 1:
         fused = _rrf(rankings)
-        hits = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:k]
+        ranked = sorted(fused.items(), key=lambda item: item[1], reverse=True)[:k]
     else:
-        hits = bm25_hits[:k]
+        ranked = keyword_hits[:k]
 
-    # Tell the caller when --exact would have shown something this ranking hid.
-    #
-    # Score-aware fusion was tried first and measured: no weighting recovers a
-    # buried verbatim match without breaking paraphrase queries, because a high
-    # BM25 score means "these exact words are dense here" — decisive for a quote,
-    # misleading for a paraphrase. The data cannot tell those apart; only the
-    # asker's INTENT can, and that is not in the query.
-    #
-    # So the modes stay separate and the RESULTS are never silently switched.
-    # This only ever adds a note, which is why a threshold is acceptable here
-    # and was not acceptable as a way to pick the ranking.
-    if notes is not None and not exact and len(rankings) > 1 and len(bm25_hits) > 1:
-        (best_i, best_s), (_, second_s) = bm25_hits[0], bm25_hits[1]
-        shown = {i for i, _ in hits}
-        if second_s > 0 and best_s >= 2 * second_s and best_i not in shown:
-            b = blocks[best_i]
-            notes.append(
-                f"A near-verbatim keyword match was outranked by meaning: "
-                f"{b['video']} [{b['time']}]. Rerun with --exact to see it.")
+    if notes is not None:
+        note = _hidden_verbatim_note(blocks, keyword_hits,
+                                     {index for index, _ in ranked})
+        if note:
+            notes.append(note)
 
     results = []
-    for i, score in hits:
-        b = blocks[i]
-        snippet = re.sub(r"\s+", " ", b["text"])[:280]
+    for index, score in ranked:
+        block = blocks[index]
         results.append({
-            "video": b["video"], "time": b["time"],
-            "link": _link_at_time(b["url"], b["time"]),
+            "video": block["video"], "time": block["time"],
+            "link": _link_at_time(block["url"], block["time"]),
             "score": round(float(score), 4), "method": method,
-            "snippet": snippet,
+            "snippet": re.sub(r"\s+", " ", block["text"])[:SNIPPET_CHARS],
         })
     return results
 
 
+def _hidden_verbatim_note(blocks: list[dict],
+                          keyword_hits: list[tuple[int, float]],
+                          shown: set[int]) -> str | None:
+    """Warn when fusion dropped a hit the keyword ranking was certain about.
+
+    Weighting the rankings cannot fix this in general: a dominant BM25 score
+    means the words are dense here, which is decisive for a quotation and
+    misleading for a paraphrase, and nothing in the corpus distinguishes the
+    two intents. So the ranking is left alone and the caller is told instead."""
+    if len(keyword_hits) < 2:
+        return None
+    (best_index, best_score), (_, runner_up) = keyword_hits[0], keyword_hits[1]
+    if best_index in shown or runner_up <= 0:
+        return None
+    if best_score < VERBATIM_DOMINANCE * runner_up:
+        return None
+    block = blocks[best_index]
+    return (f"a stronger keyword match was outranked by meaning: "
+            f"{block['video']} [{block['time']}] — repeat with --exact to see it")
+
+
 def main(argv: list[str] | None = None) -> int:
-    # argparse, NOT hand-rolled sys.argv parsing. The old code read argv[1],
-    # argv[2] and scanned for "--k", so any other flag was silently ignored:
-    # `--video Hardmax` searched the whole corpus and returned another video,
-    # with no error. argparse rejects unknown arguments, which closes that
-    # failure mode for every flag added from now on.
     parser = argparse.ArgumentParser(
         prog="search.py",
         description="Search this mind's corpus: question -> video + [mm:ss] + deep link.")
@@ -409,10 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exact", action="store_true",
                         help="BM25 only: use when VERIFYING a quote you already "
                              "have (keyword precision beats meaning here)")
-    parser.add_argument("--floor", type=float, default=_SEMANTIC_FLOOR,
+    parser.add_argument("--floor", type=float, default=DEFAULT_SEMANTIC_FLOOR,
                         metavar="COS",
                         help=f"minimum cosine for a semantic hit "
-                             f"(default: {_SEMANTIC_FLOOR}; lower = more recall, "
+                             f"(default: {DEFAULT_SEMANTIC_FLOOR}; lower = more recall, "
                              f"more noise on off-topic questions)")
     parser.add_argument("--index", action="store_true",
                         help="(re)build the semantic layer, then exit")

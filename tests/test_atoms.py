@@ -80,10 +80,7 @@ class TestSrtClean(unittest.TestCase):
 
 
 class TestCaptionNoise(unittest.TestCase):
-    """Auto-sub artifacts used to survive into the corpus, where — being
-    frequent and evenly spread — they scored as domain signal: 'music' ranked
-    2nd in signals.md and [laughter]/[snorts]/[clears throat] formed a whole
-    MindGraph community."""
+    """Stripping caption artefacts from subtitle text."""
 
     def test_strips_html_entities(self):
         self.assertNotIn("&nbsp;", srt_clean.strip_caption_noise("hello&nbsp;world"))
@@ -299,8 +296,7 @@ class TestSearch(unittest.TestCase):
 
 
 class TestBrowse(unittest.TestCase):
-    """index.json, classes.json and meta.json were rich files with no reader:
-    186 chapters and 12 topics unreachable without hand-written parsing."""
+    """Reading the catalogue artefacts through the CLI."""
 
     def _mind(self, root: Path) -> None:
         (root / "meta.json").write_text(json.dumps({
@@ -348,13 +344,10 @@ class TestBrowse(unittest.TestCase):
 
 
 class TestSearchCli(unittest.TestCase):
-    """Regressions from the use-case battery run against a real generated mind."""
+    """Argument handling and ranking invariants."""
 
     def test_unknown_flag_is_an_error_not_ignored(self):
-        """`--video X` used to be silently dropped: the search ran over the whole
-        corpus and returned another video, with no warning. Hand-rolled argv
-        parsing accepted anything; argparse rejects it. This guards the whole
-        class, not just --video."""
+        """An unrecognised flag must fail loudly rather than be ignored."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_mind_fixture(root)
@@ -386,9 +379,7 @@ class TestSearchCli(unittest.TestCase):
                 search.query(root, "pinecone", video="no-such-video"), [])
 
     def test_title_match_outranks_a_denser_unrelated_block(self):
-        """'what is the mog chart' returned a cat video that said 'mog' three
-        times; the video CALLED The Mog Chart never surfaced. BM25 scores
-        density inside a 60s block and cannot know what a video is about."""
+        """A title naming the subject outranks a denser passing mention."""
         blocks = [
             {"video": "K SHAMI REACTS to MAJOR COPE", "text": "mog mog mog cats"},
             {"video": "The Mog Chart (F x H = SMV)", "text": "plot your face"},
@@ -398,10 +389,7 @@ class TestSearchCli(unittest.TestCase):
         self.assertEqual(ranking[0], 1)          # the video actually named that
 
     def test_exact_mode_uses_bm25_only(self):
-        """RRF fuses by RANK, discarding how far ahead a hit was: a near-verbatim
-        match at 30.8 vs 11.2 sits one rank up and can be outvoted. Right for a
-        question, wrong for verifying a quote — hence an explicit mode rather
-        than a threshold that flips silently."""
+        """`exact` must bypass fusion and rank on keywords alone."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_mind_fixture(root)
@@ -410,10 +398,7 @@ class TestSearchCli(unittest.TestCase):
             self.assertEqual(hits[0]["method"], "bm25")
 
     def test_note_never_changes_the_results(self):
-        """The hint is additive only. Switching the RANKING on a score threshold
-        was measured and rejected — no weighting recovers a buried verbatim match
-        without breaking paraphrase queries — so the modes stay separate and the
-        results are never silently swapped."""
+        """Requesting notes must not alter the ranking."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_mind_fixture(root)
@@ -432,9 +417,7 @@ class TestSearchCli(unittest.TestCase):
             self.assertEqual(notes, [])   # fixture blocks are near-identical
 
     def test_title_ignores_uninformative_query_terms(self):
-        """"how do I fix a diesel turbocharger" matched the title "How to Debloat"
-        on the single word "how" and returned it for a question the corpus knows
-        nothing about."""
+        """Terms too common to identify a video must not match a title."""
         blocks = [{"video": "How to Debloat (Every REAL Method)", "text": "x"}]
         idf = {"how": 0.97, "diesel": 4.0}          # 0.97 < _MIN_TITLE_IDF
         self.assertEqual(search._title_ranking(blocks, ["how"], idf), [])
@@ -444,21 +427,18 @@ class TestSearchCli(unittest.TestCase):
                                   {**idf, "debloat": 3.5}), [0])
 
     def test_semantic_floor_rejects_off_topic(self):
-        """Cosine always has a nearest neighbour: without a floor, installing
-        fastembed silently defeated the 'no results' message BM25 got right."""
-        self.assertLess(0.355, search._SEMANTIC_FLOOR)   # worst off-topic seen
-        self.assertLess(search._SEMANTIC_FLOOR, 0.409)   # weakest on-topic seen
+        """The floor must sit between the sampled off-topic and on-topic bands."""
+        self.assertLess(0.355, search.DEFAULT_SEMANTIC_FLOOR)   # worst off-topic seen
+        self.assertLess(search.DEFAULT_SEMANTIC_FLOOR, 0.409)   # weakest on-topic seen
 
     def test_title_ranking_is_empty_when_nothing_matches(self):
-        """It must contribute NOTHING rather than a random order, or it would
-        inject noise into the fusion on every unrelated query."""
+        """No match must contribute nothing, not an arbitrary order."""
         blocks = [{"video": "Food Tier List", "text": "x"}]
         self.assertEqual(search._title_ranking(blocks, ["rhinoplasty"], {}), [])
 
 
 class TestBuildGraph(unittest.TestCase):
-    """Regressions found by the first end-to-end run on a SMALL channel (28
-    videos): the graph collapsed to 3 edges and 3 meaningless communities."""
+    """Graph construction on small and large corpora."""
 
     def test_min_edge_scales_down_on_small_corpus(self):
         # 28 videos: the fixed 5 was 18% of the corpus — nothing survived it.

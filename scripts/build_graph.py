@@ -40,10 +40,10 @@ def _concepts(documents: list[str], n_words: int = 160, n_phrases: int = 120):
     needs, and it is language-agnostic: no stopword list to maintain."""
     words, phrases = frequent_words.tfidf_signals(documents, n_words, n_phrases)
     if not words:
-        # Corpus too small for TF-IDF: below ~4 videos its df>1 filter and its
-        # 0.60 ceiling exclude each other and everything is discarded. Fall back
-        # to raw frequency, exactly as signals_markdown does, so a 2-3 video
-        # playlist still gets a graph instead of an empty one.
+        # Below about four documents TF-IDF selects nothing: its "more than one
+        # document" rule and its ceiling leave no room between them. Fall back to
+        # raw frequency, as signals_markdown does, so a short playlist still
+        # yields a graph rather than an empty one.
         joined = "\n".join(documents)
         words = frequent_words.top_words(joined, n_words)
         phrases = frequent_words.top_phrases(joined, n_phrases)
@@ -55,11 +55,11 @@ def _present_concepts(text: str, words: list[str], phrases: list[str],
     """Concepts present in a single video.
 
     A concept counts as present only when it occurs at least `min_tf` times.
-    Said once, a term is almost always outro boilerplate ("notification button",
-    "daily uploads", "music") rather than a topic of that video — and boilerplate
-    co-occurs perfectly with itself across the channel, so it used to produce the
-    strongest fake communities in the graph. Language-agnostic: it filters by
-    repetition, not by a word list."""
+    Said once, a term is usually outro boilerplate ("notification button",
+    "daily uploads") rather than a subject of that video, and such phrases
+    recur in every video, which makes them look like the channel's strongest
+    theme. Filtering by repetition keeps this language-agnostic: there is no
+    stopword list to maintain."""
     counts = Counter(frequent_words._tokenize(text))
     lower = text.lower()
     found = {w for w in words if counts[w] >= min_tf}
@@ -70,9 +70,9 @@ def _present_concepts(text: str, words: list[str], phrases: list[str],
 def _dedupe_variants(vocabulary: list[str], df: Counter) -> list[str]:
     """Collapses singular/plural twins ("dating app" / "dating apps").
 
-    They are one concept, and since they co-occur almost perfectly they scored
-    the highest PMI in the graph — filling the communities with pairs that say
-    nothing. Keeps the more frequent form, preserving vocabulary order."""
+    They are one concept, and near-perfect co-occurrence gives them the highest
+    PMI of any pair, which fills the communities with couplings that say
+    nothing. Keeps the more frequent form and the vocabulary's order."""
     kept: dict[str, str] = {}
     for c in vocabulary:
         key = " ".join(w[:-1] if len(w) > 3 and w.endswith("s") else w
@@ -126,11 +126,10 @@ def build(root: str | Path, min_edge: int | None = None, max_edges: int = 400,
     words, phrases = _concepts(pieces, n_words=160, n_phrases=120)
     n_doc = max(len(texts), 1)
 
-    # ADAPTIVE THRESHOLD. min_edge used to be a fixed 5, tuned on 200-300 video
-    # corpora. On a small channel that is an absolute wall: 5 videos out of 28 is
-    # 18% of the corpus, so virtually no pair clears it and the graph collapses to
-    # a handful of trivial twins. Scale it with the corpus, but never above the
-    # historical 5 — graphs already built on large channels stay identical.
+    # An absolute edge threshold is a wall on a small channel: five videos out
+    # of a few dozen is a large share of the corpus, and almost no pair clears
+    # it. Scale it with the corpus, capped so that large channels keep the
+    # threshold their graphs were built with.
     if min_edge is None:
         min_edge = max(2, min(5, round(0.08 * n_doc)))
 

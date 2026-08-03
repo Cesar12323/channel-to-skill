@@ -292,9 +292,9 @@ def main() -> int:
     manifest: list[dict] = []
 
     # RESUME BY ID: the file name is anchored to the video ID (stable), not to
-    # the position in the channel. With the old positional names NNN-slug.md
-    # every new upload shifted the indexes → duplicates and re-downloads. The
-    # id→file map also recognizes legacy files (via frontmatter) and migrates.
+    # the position in the channel, which shifts with every new upload and would
+    # make resume re-download everything. The id→file map also recognises files
+    # left by earlier versions (via frontmatter) and renames them.
     existing: dict[str, Path] = {}
     for p in sources_dir.glob("*.md"):
         if p.stat().st_size > 200:
