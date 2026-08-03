@@ -431,6 +431,24 @@ class TestSearchCli(unittest.TestCase):
             search.query(root, "pinecone", k=3, notes=notes)
             self.assertEqual(notes, [])   # fixture blocks are near-identical
 
+    def test_title_ignores_uninformative_query_terms(self):
+        """"how do I fix a diesel turbocharger" matched the title "How to Debloat"
+        on the single word "how" and returned it for a question the corpus knows
+        nothing about."""
+        blocks = [{"video": "How to Debloat (Every REAL Method)", "text": "x"}]
+        idf = {"how": 0.97, "diesel": 4.0}          # 0.97 < _MIN_TITLE_IDF
+        self.assertEqual(search._title_ranking(blocks, ["how"], idf), [])
+        # an informative term still matches
+        self.assertEqual(
+            search._title_ranking(blocks, ["how", "debloat"],
+                                  {**idf, "debloat": 3.5}), [0])
+
+    def test_semantic_floor_rejects_off_topic(self):
+        """Cosine always has a nearest neighbour: without a floor, installing
+        fastembed silently defeated the 'no results' message BM25 got right."""
+        self.assertLess(0.355, search._SEMANTIC_FLOOR)   # worst off-topic seen
+        self.assertLess(search._SEMANTIC_FLOOR, 0.409)   # weakest on-topic seen
+
     def test_title_ranking_is_empty_when_nothing_matches(self):
         """It must contribute NOTHING rather than a random order, or it would
         inject noise into the fusion on every unrelated query."""

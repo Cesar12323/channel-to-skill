@@ -41,6 +41,24 @@ import source_md  # noqa: E402
 _EMB_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 _CACHE_FILE = ".search_cache.json"
 
+# Cosine similarity ALWAYS has a nearest neighbour: vector space has no notion
+# of "no match", so without a floor an off-topic question returns the least
+# unrelated passage with a confident-looking score. Installing fastembed used to
+# silently defeat the "no results" message that BM25 alone got right.
+#
+# Measured on a 28-video corpus with the model above (max cosine per query):
+#   off-topic  (bitcoin / diesel engines / pizza dough)   0.148 - 0.355
+#   on-topic   (incl. Italian questions on English video) 0.409 - 0.686
+# 0.35 sits in that gap. It is calibrated on ONE corpus and ONE model, so it is
+# a default, not a law — override with --floor if a channel behaves differently.
+_SEMANTIC_FLOOR = 0.35
+
+# A query term must carry this much IDF before it may match a video TITLE.
+# With BM25's idf = log(1 + (N-df+0.5)/(df+0.5)), 1.0 is the point where a term
+# appears in roughly 37% of blocks — beyond that it cannot indicate WHICH video
+# is relevant. Derived from the formula, not tuned against a channel.
+_MIN_TITLE_IDF = 1.0
+
 _re_word = re.compile(r"[a-zàèéìòù0-9][a-zàèéìòù0-9'\-]{1,}", re.IGNORECASE)
 _re_time = re.compile(r"\*\*\[(\d{1,3}:\d{2})\]\*\*")
 
@@ -233,8 +251,19 @@ def _title_ranking(blocks: list[dict], query_tokens: list[str],
 
     Titles are written by the creator and are highly indicative. Matches are
     weighted with BM25's own IDF (reused, not re-derived) so "the" cannot
-    count as much as "mog"."""
-    wanted = set(query_tokens)
+    count as much as "mog".
+
+    Uninformative query terms are dropped outright rather than merely
+    down-weighted: "how do I fix a diesel turbocharger" matched the title
+    "How to Debloat (Every REAL Method)" on the single word "how" and returned
+    it for a question the corpus knows nothing about. With BM25's IDF formula
+    the cut below corresponds to "present in more than ~37% of blocks", i.e. a
+    term that says nothing about WHICH video is relevant. Measured here:
+    the 0.03 · you 0.03 · for 0.28 · get 0.71 · how 0.97 | nose 2.73 ·
+    hypergamy 2.95 · chart 3.10 · fix 3.29 — the gap is wide."""
+    wanted = {t for t in query_tokens if idf.get(t, 0.0) >= _MIN_TITLE_IDF}
+    if not wanted:
+        return []
     scores: dict[int, float] = {}
     for i, b in enumerate(blocks):
         hit = wanted & set(_tokenize(b["video"]))
@@ -247,7 +276,8 @@ def _title_ranking(blocks: list[dict], query_tokens: list[str],
 
 def query(root: str | Path, question: str, k: int = 5,
           video: str | None = None, exact: bool = False,
-          notes: list[str] | None = None) -> list[dict]:
+          notes: list[str] | None = None,
+          floor: float = _SEMANTIC_FLOOR) -> list[dict]:
     """Best passages for `question`, optionally restricted to one video.
 
     Up to three rankings are fused with RRF: BM25 (words), title match (what a
@@ -300,9 +330,11 @@ def query(root: str | Path, question: str, k: int = 5,
                             dtype=np.float32)
         q_vector /= np.linalg.norm(q_vector) + 1e-9
         cosines = vectors @ q_vector
-        semantic_ranking = _keep([int(i) for i in np.argsort(-cosines)])
-        rankings.append(semantic_ranking[:50])
-        method = "hybrid"
+        semantic_ranking = _keep([int(i) for i in np.argsort(-cosines)
+                                  if cosines[i] >= floor])
+        if semantic_ranking:
+            rankings.append(semantic_ranking[:50])
+            method = "hybrid"
 
     if len(rankings) > 1:
         fused = _rrf(rankings)
@@ -362,6 +394,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exact", action="store_true",
                         help="BM25 only: use when VERIFYING a quote you already "
                              "have (keyword precision beats meaning here)")
+    parser.add_argument("--floor", type=float, default=_SEMANTIC_FLOOR,
+                        metavar="COS",
+                        help=f"minimum cosine for a semantic hit "
+                             f"(default: {_SEMANTIC_FLOOR}; lower = more recall, "
+                             f"more noise on off-topic questions)")
     parser.add_argument("--index", action="store_true",
                         help="(re)build the semantic layer, then exit")
     opts = parser.parse_args(argv)
@@ -378,7 +415,8 @@ def main(argv: list[str] | None = None) -> int:
 
     notes: list[str] = []
     results = query(opts.mind_dir, opts.question, opts.k,
-                    video=opts.video, exact=opts.exact, notes=notes)
+                    video=opts.video, exact=opts.exact, notes=notes,
+                    floor=opts.floor)
     if not results:
         # Say it. Printing nothing is indistinguishable from a crash, and the
         # caller cannot tell "not in this corpus" from "something went wrong".
