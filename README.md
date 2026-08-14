@@ -47,6 +47,7 @@ highest-impact upgrade to a generated mind.
 ## Querying a generated mind
 ```bash
 python tools/search.py . "your question" --k 5   # → video + [mm:ss] + deep link
+python tools/search.py . "a quote" --exact       # VERIFYING a quote you already have
 python tools/search.py . "q" --video "Tier"      # restrict to matching titles
 python tools/search.py . --index                 # (re)build the semantic layer
 
@@ -55,7 +56,8 @@ python tools/browse.py . --topics                # format/topic taxonomy
 python tools/browse.py . --chapters "nose"       # chapters matching a term
 ```
 `search.py` answers *"where was this said?"*, `browse.py` answers *"what is in
-here?"*.
+here?"*. Use `--exact` when you are checking a quote you already have: the
+hybrid ranking favours meaning and can bury a verbatim match.
 
 ## Atoms (SOLID)
 - `console.py` — UTF-8 + line-buffered stdout for every entry point (accented titles survive on Windows; progress is visible when piped)
@@ -65,6 +67,7 @@ here?"*.
 - `transcribe.py` — audio → text (faster-whisper, offline)
 - `frequent_words.py` — word/bigram counts (deterministic)
 - `source_md.py` — single parser for source sections (`<!-- transcript -->` marker, legacy-heading fallback)
+- `extract_links.py` — mines the descriptions for public resources, separating them from per-video boilerplate → pre-populated `links.md`
 - `build_index.py` — index.json: topic→video+timestamp map with deep links
 - `build_graph.py` — MindGraph: knowledge graph (concepts, PMI communities, god nodes) → graph.json/report/html
 - `search.py` — hybrid BM25+semantic retrieval with on-disk cache: query → exact passages (video+timestamp+deep link)

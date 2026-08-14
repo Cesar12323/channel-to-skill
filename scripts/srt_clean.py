@@ -1,8 +1,10 @@
-"""Atom: subtitle file (SRT/VTT) -> clean text with time markers.
+"""Subtitle file (SRT/VTT) to clean text with time markers.
 
-Single responsibility: turn a subtitle file into (a) readable prose and
-(b) a list of (seconds, text) cues for citability. YouTube auto-subs repeat
-lines while scrolling, so de-duplication happens at line level.
+Turns a subtitle file into readable prose and into a list of (seconds, text)
+cues for citability. That is the whole job.
+
+YouTube auto-subs repeat lines while scrolling. De-duplication therefore
+happens at line level.
 """
 from __future__ import annotations
 
@@ -17,25 +19,28 @@ _re_time = re.compile(
 _re_tag = re.compile(r"<[^>]+>")          # inline vtt tags like <c> or <00:00:01.000>
 _re_number_only = re.compile(r"^\d+$")     # srt cue index lines
 
-# Non-speech caption annotations: [Music], [laughter], [snorts], [applause],
-# and YouTube's censored-profanity marker, which arrives as [&nbsp;__&nbsp;].
-# Bounded to 40 chars so a genuine spoken aside in brackets survives.
+# Non-speech caption annotations such as [Music], [laughter], [snorts] and
+# [applause]. YouTube's censored-profanity marker also lands here, arriving
+# as [&nbsp;__&nbsp;]. Bounded to 40 chars so a genuine spoken aside in
+# brackets survives.
 _re_annotation = re.compile(r"\[[^\]]{0,40}\]")
 _re_speaker = re.compile(r">>+")           # speaker-change marker, as &gt;&gt;
 
 
 def strip_caption_noise(text: str) -> str:
-    """Removes what the CAPTIONER wrote, keeping what the SPEAKER said.
+    """Removes what the captioner wrote and keeps what the speaker said.
 
-    Auto-subs carry HTML entities and non-speech annotations. Left in, they are
-    not just ugly: they are frequent and evenly spread, so they score as real
-    domain signal — "music" ranked second in signals.md and [laughter]/[snorts]/
-    [clears throat] formed an entire community of the MindGraph. Noise that
-    repeats looks exactly like a topic to every downstream count."""
+    Auto-subs carry HTML entities and non-speech annotations. Leaving them in
+    is not just ugly. They are frequent and evenly spread, so every downstream
+    count reads them as real domain signal. In one run "music" ranked second
+    in signals.md, and [laughter], [snorts] and [clears throat] formed a whole
+    community of their own in the MindGraph. Noise that repeats looks exactly
+    like a topic.
+    """
     text = html.unescape(text)             # &gt;&gt; -> >>, &nbsp; -> \xa0
     text = text.replace("\xa0", " ")
     text = _re_annotation.sub(" ", text)
-    # Speaker changes carry real information in interviews: keep them as the
+    # Speaker changes carry real information in interviews. Keep them as the
     # conventional dash instead of dropping them.
     text = _re_speaker.sub(" — ", text)
     return text
@@ -46,11 +51,11 @@ def _to_seconds(h: str, m: str, s: str, ms: str) -> float:
 
 
 def cues(path: str | Path) -> list[tuple[float, str]]:
-    """Returns [(start_second, text_line), ...] de-duplicated per LINE.
+    """Returns [(start_second, text_line), ...] de-duplicated per line.
 
-    YouTube auto-subs scroll: each cue repeats the visible lines of the
-    previous cue while adding a new one. De-dup must happen per line, not per
-    cue, otherwise the text comes out roughly doubled.
+    YouTube auto-subs scroll. Each cue repeats the visible lines of the
+    previous cue and adds a new one. De-duplication must therefore happen per
+    line rather than per cue, otherwise the text comes out roughly doubled.
     """
     raw = Path(path).read_text(encoding="utf-8", errors="replace")
     out: list[tuple[float, str]] = []
@@ -70,8 +75,9 @@ def cues(path: str | Path) -> list[tuple[float, str]]:
         text = _re_tag.sub("", line)
         text = strip_caption_noise(text)
         text = re.sub(r"\s+", " ", text).strip()
-        # A line that was ONLY an annotation ("[Music]") is now empty: drop it,
-        # and do not let it become `last` or the scroll-dedup loses its anchor.
+        # A line that was only an annotation like "[Music]" is now empty.
+        # Drop it, and do not let it become `last`, or the scroll-dedup
+        # loses its anchor.
         if not text or text == "—" or text == last:
             continue
         # line that merely extends the previous one (scrolling): replace it
@@ -89,9 +95,12 @@ def plain_text(path: str | Path) -> str:
 
 
 def markdown_from_cues(cue_list: list[tuple[float, str]], every: int = 60) -> str:
-    """Cues (second, text) -> prose with a [mm:ss] marker roughly every
-    `every` seconds. Single formatter for subtitles AND whisper (transcribe.py
-    delegates here: same time signature everywhere)."""
+    """Cues (second, text) to prose with a [mm:ss] marker roughly every
+    `every` seconds.
+
+    This is the single formatter for both subtitles and whisper. transcribe.py
+    delegates here so the time signature stays the same everywhere.
+    """
     lines: list[str] = []
     next_mark = 0.0
     for at, text in cue_list:

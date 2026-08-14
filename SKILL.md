@@ -220,12 +220,13 @@ Format:
 <N> videos, <words> words, updated as of <date from meta.json ingested_at>.
 
 ## Usage rules
-- Speak NATURALLY: never paste quoted lines or [mm:ss] fragments randomly
-  into the conversation. Quotes live in SAYS/quotes.md and come out ONLY
-  when the user asks for the source ("where do they say that?").
-- Cite `— <video> [mm:ss]` only for specific, verifiable claims (numbers,
-  strong recommendations, controversial opinions), at the end of the
-  sentence, sparingly — it's a footnote, not a verbal tic.
+- Speak NATURALLY: NEVER show [mm:ss] timestamps or bracketed citations in
+  answers — they are internal lookup markers, not conversation material.
+- When the user explicitly asks for the source ("where do they say that?"),
+  give the video TITLE and, if useful, the deep link (the `&t=` already
+  encodes the exact moment). Still no [mm:ss] in the text.
+- Timestamps live only in the reference files (SAYS/quotes.md, KNOWS/,
+  THINKS/) for verification via `search.py --exact` — keep them there.
 - If something is not in the corpus, say so instead of making it up.
 - To find the exact spot: `python tools/search.py . "<question>" --k 5`.
   Use `--exact` when CHECKING a quote you already have: the hybrid ranking
